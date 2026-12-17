@@ -1409,6 +1409,44 @@ class LampDataManager:
         """
         cur.execute(query, params)
         rows = cur.fetchall()
+
+        # Fetch total Invoice Q'ty from receive_batches (deduplicated by GRN) for each Part in that Invoice & PO
+        rec_where = ["po_no IS NOT NULL", "po_no > 0"]
+        rec_params = []
+        if po_no and str(po_no).upper() not in ("ALL", "WAIT_PO"):
+            rec_where.append("po_no = ?")
+            try:
+                rec_params.append(int(po_no))
+            except (ValueError, TypeError):
+                rec_params.append(str(po_no))
+        if invoice_no and str(invoice_no).upper() not in ("ALL", "WAIT_PO"):
+            rec_where.append("invoice_no = ?")
+            rec_params.append(str(invoice_no))
+
+        rec_query = f"""
+            SELECT invoice_no, po_no, line, part_no, SUM(qty_received) as total_inv_qty
+            FROM (
+                SELECT invoice_no, po_no, line, part_no, qty_received
+                FROM receive_batches
+                WHERE {' AND '.join(rec_where)}
+                GROUP BY COALESCE(NULLIF(grn, ''), id)
+            )
+            GROUP BY invoice_no, po_no, line, part_no
+        """
+        cur.execute(rec_query, rec_params)
+        inv_qty_by_line = {}
+        inv_qty_by_inv_po_part = {}
+        inv_qty_by_po_part = {}
+        for r_inv, r_po, r_line, r_part, r_qty in cur.fetchall():
+            q_val = int(r_qty or 0)
+            s_inv = str(r_inv or "").strip()
+            s_po = str(r_po or "").strip()
+            s_line = str(r_line) if r_line is not None else ""
+            s_part = str(r_part or "").strip().upper()
+            inv_qty_by_line[(s_inv, s_po, s_line, s_part)] = q_val
+            inv_qty_by_inv_po_part[(s_inv, s_po, s_part)] = inv_qty_by_inv_po_part.get((s_inv, s_po, s_part), 0) + q_val
+            inv_qty_by_po_part[(s_po, s_part)] = inv_qty_by_po_part.get((s_po, s_part), 0) + q_val
+
         conn.close()
 
         # Demo/sample fallback if no scans and rack 170 requested (matches user's screenshot)
@@ -1427,6 +1465,22 @@ class LampDataManager:
                 racks_map[r_no] = []
 
             p_name = p_name or self.parts_master.get(p_no, {}).get("part_name", "")
+
+            # Resolve total Invoice Q'ty for this Part in this PO/Invoice
+            s_inv = str(inv or (invoice_no if invoice_no and str(invoice_no).upper() not in ("ALL", "WAIT_PO") else "")).strip()
+            s_po = str(po if po else (po_no if po_no and str(po_no).upper() not in ("ALL", "WAIT_PO") else "")).strip()
+            s_line = str(line) if line is not None else ""
+            s_part = str(p_no or "").strip().upper()
+
+            if (s_inv, s_po, s_line, s_part) in inv_qty_by_line:
+                inv_qty = inv_qty_by_line[(s_inv, s_po, s_line, s_part)]
+            elif (s_inv, s_po, s_part) in inv_qty_by_inv_po_part:
+                inv_qty = inv_qty_by_inv_po_part[(s_inv, s_po, s_part)]
+            elif s_po and (s_po, s_part) in inv_qty_by_po_part:
+                inv_qty = inv_qty_by_po_part[(s_po, s_part)]
+            else:
+                inv_qty = d_qty
+
             racks_map[r_no].append({
                 "rack_no": r_no,
                 "po_no": po if po else (po_no if po_no and po_no != "ALL" else "-"),
@@ -1434,7 +1488,7 @@ class LampDataManager:
                 "part_no": p_no,
                 "part_name": p_name,
                 "invoice_no": inv or invoice_no or "11726091882",
-                "invoice_qty": d_qty,
+                "invoice_qty": inv_qty,
                 "dom_qty": d_qty,
                 "exp_qty": "",
                 "delivery_qty": d_qty,
@@ -3415,6 +3469,8 @@ class LampDataManager:
         return items
 
     def sync_to_plan_production(self, target_date=None, target_po=None, plan_url="http://localhost:5000"):
+        """(DISABLED) Sends daily packed quantities to Plan Production - disabled per user request."""
+        return {"success": True, "message": "ตัดการส่งข้อมูลตรงไปยัง Plan Production แล้วตามความต้องการของผู้ใช้งาน", "synced_count": 0, "results": []}
         """
         Sends the daily packed quantities from LAMP Packing System directly to
         Plan Production (port 5000) under Process: 'Packing'.
