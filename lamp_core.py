@@ -637,8 +637,8 @@ class LampDataManager:
                 "grn": grn,
                 "receive_date": r_date,
                 "invoice_no": inv if inv != "PENDING" else "-",
-                "po_no": po if po > 0 else 0,
-                "line": line if line > 0 else 0,
+                "po_no": po if (po and po > 0) else 0,
+                "line": line if (line and line > 0) else 0,
                 "part_no": p_no,
                 "part_name": p_name or self.parts_master.get(p_no, {}).get("part_name", ""),
                 "qty_received": qty,
@@ -2546,105 +2546,134 @@ class LampDataManager:
                 "updated": 0
             }
 
-        conn = sqlite3.connect(self.db_path)
-        cur = conn.cursor()
-
-        # Load existing GRN records into map {grn: {"id": id, "qty": qty, "inv": inv, "po": po, "line": line, "part": part}}
-        cur.execute("SELECT id, grn, qty_received, invoice_no, po_no, line, part_no FROM receive_batches WHERE grn IS NOT NULL AND grn != ''")
-        existing_grns = {}
-        for r in cur.fetchall():
-            existing_grns[r[1]] = {
-                "id": r[0],
-                "qty": r[2],
-                "inv": r[3],
-                "po": r[4],
-                "line": r[5],
-                "part": r[6]
-            }
-
-        now_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        to_insert = []
-        updated_count = 0
-
-        for r in wms_rows:
-            grn = str(r.get("receive_no") or r.get("tool") or "").strip()
-            if not grn:
-                continue
-
-            po_raw = r.get("PO_no")
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=30)
             try:
-                po_no = int(po_raw) if po_raw is not None else 0
-            except (ValueError, TypeError):
-                po_no = 0
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA busy_timeout=30000;")
+            except Exception:
+                pass
+            cur = conn.cursor()
 
-            r_date = str(r.get("receive_date") or "").strip()
-            d_obj = parse_date_obj(r_date)
-            # Sync receives from SYSTEM_START_DATE onwards, or open/incomplete POs (e.g. PO 229530)
-            if po_no not in OPEN_INCOMPLETE_POS:
-                if not d_obj or d_obj < SYSTEM_START_DATE:
+            # Load existing GRN records into map {grn: {"id": id, "qty": qty, "inv": inv, "po": po, "line": line, "part": part}}
+            cur.execute("SELECT id, grn, qty_received, invoice_no, po_no, line, part_no FROM receive_batches WHERE grn IS NOT NULL AND grn != ''")
+            existing_grns = {}
+            for r in cur.fetchall():
+                existing_grns[r[1]] = {
+                    "id": r[0],
+                    "qty": r[2],
+                    "inv": r[3],
+                    "po": r[4],
+                    "line": r[5],
+                    "part": r[6]
+                }
+
+            now_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            to_insert = []
+            seen_new_grns = set()
+            updated_count = 0
+
+            for r in wms_rows:
+                grn = str(r.get("receive_no") or r.get("tool") or "").strip()
+                if not grn:
                     continue
 
-            inv_no = str(r.get("inv_no") or "").strip()
+                po_raw = r.get("PO_no")
+                try:
+                    po_no = int(po_raw) if po_raw is not None else 0
+                except (ValueError, TypeError):
+                    po_no = 0
 
-            line_raw = r.get("line")
+                r_date = str(r.get("receive_date") or "").strip()
+                d_obj = parse_date_obj(r_date)
+                # Sync receives from SYSTEM_START_DATE onwards, or open/incomplete POs (e.g. PO 229530)
+                if po_no not in OPEN_INCOMPLETE_POS:
+                    if not d_obj or d_obj < SYSTEM_START_DATE:
+                        continue
+
+                inv_no = str(r.get("inv_no") or "").strip()
+
+                line_raw = r.get("line")
+                try:
+                    line_no = int(line_raw) if line_raw is not None else 0
+                except (ValueError, TypeError):
+                    line_no = 0
+
+                raw_part = str(r.get("part_no") or "").strip()
+                clean_p = raw_part.upper().replace("-", "").replace(" ", "")
+                p_name = str(r.get("part_name") or "").strip()
+
+                rec_qty_raw = r.get("receive_qty")
+                try:
+                    rec_qty = int(rec_qty_raw) if rec_qty_raw is not None else 0
+                except (ValueError, TypeError):
+                    rec_qty = 0
+
+                rack_no = str(r.get("receive_per_rack") or "").strip()
+
+                if grn not in existing_grns:
+                    if grn in seen_new_grns:
+                        continue
+                    seen_new_grns.add(grn)
+                    to_insert.append((
+                        now_iso,
+                        grn,
+                        r_date,
+                        inv_no,
+                        po_no,
+                        line_no,
+                        clean_p,
+                        p_name,
+                        rec_qty,
+                        "",  # kanban
+                        "",  # lot
+                        rack_no,
+                        "WMS_SYNC"
+                    ))
+                else:
+                    ex = existing_grns[grn]
+                    if ex["qty"] != rec_qty or ex["inv"] != inv_no or ex["po"] != po_no or ex["line"] != line_no or ex["part"] != clean_p:
+                        cur.execute("""
+                            UPDATE receive_batches
+                            SET qty_received = ?, invoice_no = ?, po_no = ?, line = ?, part_no = ?, part_name = ?
+                            WHERE id = ?
+                        """, (rec_qty, inv_no, po_no, line_no, clean_p, p_name, ex["id"]))
+                        updated_count += 1
+
+            if to_insert:
+                cur.executemany("""
+                    INSERT INTO receive_batches 
+                    (timestamp, grn, receive_date, invoice_no, po_no, line, part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (grn) DO UPDATE SET
+                        qty_received = EXCLUDED.qty_received,
+                        invoice_no = EXCLUDED.invoice_no,
+                        po_no = EXCLUDED.po_no,
+                        line = EXCLUDED.line,
+                        part_no = EXCLUDED.part_no,
+                        part_name = EXCLUDED.part_name
+                """, to_insert)
+
+            conn.commit()
+
+            cur.execute("SELECT COUNT(*), COUNT(DISTINCT po_no), COUNT(DISTINCT invoice_no) FROM receive_batches WHERE po_no IS NOT NULL AND po_no > 0")
+            row = cur.fetchone()
+            total_batches = row[0]
+            total_pos = row[1]
+            total_invs = row[2]
+            conn.close()
+        except Exception as db_err:
+            return {
+                "status": "ERROR",
+                "message": f"เกิดข้อผิดพลาดในการบันทึกข้อมูล WMS ลงฐานข้อมูล: {str(db_err)}"
+            }
+
+        if to_insert or updated_count:
             try:
-                line_no = int(line_raw) if line_raw is not None else 0
-            except (ValueError, TypeError):
-                line_no = 0
-
-            raw_part = str(r.get("part_no") or "").strip()
-            clean_p = raw_part.upper().replace("-", "").replace(" ", "")
-            p_name = str(r.get("part_name") or "").strip()
-
-            rec_qty_raw = r.get("receive_qty")
-            try:
-                rec_qty = int(rec_qty_raw) if rec_qty_raw is not None else 0
-            except (ValueError, TypeError):
-                rec_qty = 0
-
-            rack_no = str(r.get("receive_per_rack") or "").strip()
-
-            if grn not in existing_grns:
-                to_insert.append((
-                    now_iso,
-                    grn,
-                    r_date,
-                    inv_no,
-                    po_no,
-                    line_no,
-                    clean_p,
-                    p_name,
-                    rec_qty,
-                    "",  # kanban
-                    "",  # lot
-                    rack_no,
-                    "WMS_SYNC"
-                ))
-            else:
-                ex = existing_grns[grn]
-                if ex["qty"] != rec_qty or ex["inv"] != inv_no or ex["po"] != po_no or ex["line"] != line_no or ex["part"] != clean_p:
-                    cur.execute("""
-                        UPDATE receive_batches
-                        SET qty_received = ?, invoice_no = ?, po_no = ?, line = ?, part_no = ?, part_name = ?
-                        WHERE id = ?
-                    """, (rec_qty, inv_no, po_no, line_no, clean_p, p_name, ex["id"]))
-                    updated_count += 1
-
-        if to_insert:
-            cur.executemany("""
-                INSERT INTO receive_batches 
-                (timestamp, grn, receive_date, invoice_no, po_no, line, part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, to_insert)
-
-        conn.commit()
-
-        cur.execute("SELECT COUNT(*), COUNT(DISTINCT po_no), COUNT(DISTINCT invoice_no) FROM receive_batches WHERE po_no IS NOT NULL AND po_no > 0")
-        row = cur.fetchone()
-        total_batches = row[0]
-        total_pos = row[1]
-        total_invs = row[2]
-        conn.close()
+                import supabase_client
+                supabase_client.trigger_sync()
+            except Exception:
+                pass
 
         return {
             "status": "SUCCESS",

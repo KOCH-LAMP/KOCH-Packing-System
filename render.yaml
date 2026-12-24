@@ -3,7 +3,7 @@ services:
     name: lamp-packing-system
     env: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --workers 2 --timeout 120
+    startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 120
     plan: free
     autoDeploy: true
     envVars:

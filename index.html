@@ -2903,11 +2903,11 @@
 
       if (!inRackQtyEl) return;
       if (!currentPartNo || currentPartNo === '-') {
-        inRackQtyEl.innerText = '0 ชิ้น';
+        inRackQtyEl.innerText = '0';
         return;
       }
       const match = (rackData.parts || []).find(p => p.part_no.toUpperCase().replace(/[- ]/g, '') === currentPartNo.toUpperCase().replace(/[- ]/g, ''));
-      inRackQtyEl.innerText = (match ? match.qty : 0) + ' ชิ้น';
+      inRackQtyEl.innerText = String(match ? match.qty : 0);
     }
 
     async function openRackDetailsModal() {
@@ -4958,6 +4958,8 @@
       }
     }
 
+    let isPackScanInFlight = false;
+
     async function handlePackScanEnter() {
       const partInput = document.getElementById('packPartInput');
       const rackInput = document.getElementById('globalRackInput');
@@ -4972,6 +4974,24 @@
         partInput.focus();
         return;
       }
+      if (isPackScanInFlight) return;
+      isPackScanInFlight = true;
+
+      let reqPo = null;
+      let reqInv = null;
+      if (poVal && poVal !== 'ALL') {
+        if (poVal === 'WAIT_PO') {
+          reqPo = 'WAIT_PO';
+          reqInv = 'WAIT_PO';
+        } else if (poVal.includes('|')) {
+          const pts = poVal.split('|');
+          reqPo = pts[0] && pts[0] !== 'ALL' ? pts[0] : null;
+          reqInv = pts[1] && pts[1] !== 'ALL' && pts[1] !== '-' ? pts[1] : null;
+        } else {
+          reqPo = poVal;
+          reqInv = null;
+        }
+      }
 
       try {
         const res = await fetch('/api/scan_pack', {
@@ -4980,11 +5000,20 @@
           body: JSON.stringify({
             part_scan: partScan,
             rack_no: rackNo,
-            target_po: poVal === 'ALL' ? null : poVal,
-            target_invoice: poVal === 'ALL' ? null : poVal
+            target_po: reqPo,
+            target_invoice: reqInv
           })
         });
-        const result = await res.json();
+        let result = null;
+        try {
+          result = await res.json();
+        } catch (parseErr) {
+          throw new Error('เซิร์ฟเวอร์ตอบกลับผิดปกติ (HTTP ' + res.status + ') กรุณารอสักครู่แล้วลองใหม่');
+        }
+        if (!res.ok && (!result || result.status !== 'ERROR')) {
+          throw new Error((result && result.message) || ('HTTP ' + res.status));
+        }
+
         showScanResult(result);
 
         // Update live rack report immediately
@@ -5007,11 +5036,18 @@
         partInput.focus();
 
         // Refresh tables and progress
-        refreshData();
+        await refreshData();
 
       } catch (err) {
         console.error(err);
         playBeep('error');
+        showScanResult({
+          status: 'ERROR',
+          message: 'ไม่สามารถบันทึกการสแกนได้: ' + (err && err.message ? err.message : 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ')
+        });
+        partInput.focus();
+      } finally {
+        isPackScanInFlight = false;
       }
     }
 
@@ -5090,8 +5126,8 @@
       // Update right-side active card
       if (res.line_balance) {
         const lb = res.line_balance;
-        document.getElementById('activePartName').innerText = lb.part_name;
-        document.getElementById('activePartNo').innerText = lb.part_no;
+        document.getElementById('activePartName').innerText = lb.part_name || res.part_name || res.part_no || '-';
+        document.getElementById('activePartNo').innerText = lb.part_no || res.part_no || '-';
         document.getElementById('activeLineRec').innerText = lb.received_qty;
         document.getElementById('activeLinePacked').innerText = lb.packed_qty;
         document.getElementById('activeLineRem').innerText = lb.remaining_qty;
@@ -5104,6 +5140,19 @@
         } else {
           badge.innerText = lb.status;
           badge.className = `text-xs px-2 py-0.5 rounded-full font-semibold ${lb.status === 'COMPLETED' ? 'badge-completed' : 'badge-progress'}`;
+        }
+      } else if (res.part_no) {
+        document.getElementById('activePartName').innerText = res.part_name || res.part_no;
+        document.getElementById('activePartNo').innerText = res.part_no;
+        document.getElementById('activeLineRec').innerText = '0';
+        document.getElementById('activeLinePacked').innerText = '1';
+        document.getElementById('activeLineRem').innerText = '0';
+        document.getElementById('activeLinePercent').innerText = '0%';
+        document.getElementById('activeLineBar').style.width = '0%';
+        const badge = document.getElementById('activeLineStatusBadge');
+        if (badge) {
+          badge.innerText = res.is_wait_po ? '⏳ Wait PO' : (res.is_overpack ? 'OVERPACK' : 'RECORDED');
+          badge.className = 'text-xs px-2 py-0.5 rounded-full font-bold bg-amber-100 text-amber-900 border border-amber-300';
         }
       }
       if (res.rack_summary) {
@@ -5854,9 +5903,14 @@
 
       try {
         const res = await fetch('/api/sync_wms', { method: 'POST' });
-        const data = await res.json();
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (parseErr) {
+          throw new Error('เซิร์ฟเวอร์ตอบกลับผิดปกติ (HTTP ' + res.status + ')');
+        }
 
-        if (data.status === 'SUCCESS') {
+        if (data && data.status === 'SUCCESS') {
           playBeep('pass');
           if (data.pos) {
             systemPos = data.pos;
@@ -5869,12 +5923,12 @@
           alert(`✅ ${data.message}`);
         } else {
           playBeep('error');
-          alert(`⚠️ ${data.message || 'เกิดข้อผิดพลาดในการซิงค์ข้อมูล WMS'}`);
+          alert(`⚠️ ${(data && data.message) || 'เกิดข้อผิดพลาดในการซิงค์ข้อมูล WMS (HTTP ' + res.status + ')'}`);
         }
       } catch (e) {
         console.error('WMS sync error:', e);
         playBeep('error');
-        alert('เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์เพื่อซิงค์ข้อมูล WMS');
+        alert('เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์เพื่อซิงค์ข้อมูล WMS: ' + (e && e.message ? e.message : ''));
       } finally {
         if (navIcon) navIcon.classList.remove('fa-spin');
         if (navBtn) navBtn.disabled = false;
@@ -5916,6 +5970,8 @@
     // =========================================================================
     // Supabase Cloud PostgreSQL Sync Controllers
     // =========================================================================
+    let _autoCloudPullTriggered = false;
+
     async function checkSupabaseHealthStatus() {
       try {
         const res = await fetch('/api/supabase/status');
@@ -5923,12 +5979,31 @@
         const data = await res.json();
         const dot = document.getElementById('supabaseHeaderStatusDot');
         if (dot) {
-          if (data.connected) {
+          if (data.connected && data.in_sync) {
             dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
             dot.title = 'Supabase Cloud: เชื่อมต่อแล้ว (ข้อมูลตรงกัน 100%)';
+          } else if (data.connected) {
+            dot.className = 'w-2 h-2 rounded-full bg-amber-400 animate-pulse';
+            dot.title = 'Supabase Cloud: กำลังซิงค์ข้อมูลล่าสุด...';
           } else {
             dot.className = 'w-2 h-2 rounded-full bg-rose-500';
             dot.title = 'Supabase Cloud: ยังไม่ได้เชื่อมต่อ (' + (data.message || '') + ')';
+          }
+        }
+        // Auto-recover if server just cold-started with empty local SQLite while cloud has data
+        const localEmpty = ((data.local && data.local.pack_scans) || 0) === 0 && ((data.cloud && data.cloud.pack_scans) || 0) > 0;
+        if (data.connected && localEmpty && !_autoCloudPullTriggered) {
+          _autoCloudPullTriggered = true;
+          try {
+            await fetch('/api/supabase/sync', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ direction: 'pull_from_cloud' })
+            });
+            await refreshData();
+            checkSupabaseHealthStatus();
+          } catch (syncErr) {
+            console.log('Auto cloud pull recovery err:', syncErr);
           }
         }
       } catch (err) {
@@ -6271,7 +6346,7 @@
     // Register Service Worker for PWA with auto-update
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js?v=23')
+        navigator.serviceWorker.register('/sw.js?v=24')
           .then(reg => {
             console.log('ServiceWorker registered:', reg.scope);
             reg.update();

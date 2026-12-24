@@ -791,10 +791,16 @@ def export_dn_delivery_note_excel_view():
 
 @app.route("/api/sync_wms", methods=["POST", "GET"])
 def sync_wms():
-    res = mgr.sync_wms_receives()
-    if res.get("status") == "SUCCESS":
-        res["pos"] = mgr.get_pos_list()
-    return jsonify(res)
+    try:
+        res = mgr.sync_wms_receives()
+        if res.get("status") == "SUCCESS":
+            res["pos"] = mgr.get_pos_list()
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({
+            "status": "ERROR",
+            "message": f"เกิดข้อผิดพลาดขณะซิงค์ WMS: {str(e)}"
+        }), 500
 
 
 @app.route("/api/receive_batches", methods=["GET"])
