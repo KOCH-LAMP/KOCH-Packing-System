@@ -72,20 +72,58 @@ def parse_and_validate_part_scan(scan_text: str, valid_parts_set: set) -> dict:
       'is_in_master': bool
     }
     """
-    raw = str(scan_text).strip().upper()
+    raw = str(scan_text).strip().strip("*").upper()
     norm_no_dash = raw.replace("-", "").replace(" ", "")
 
-    # 1. Check if the entire string directly matches a known part
-    if norm_no_dash in valid_parts_set:
-        return {
-            "raw": scan_text,
-            "clean_part": norm_no_dash,
-            "has_checksum": False,
-            "is_checksum_valid": None,
-            "is_in_master": True,
-        }
+    # Helper to test a single candidate token
+    def _match_token(tok_raw, tok_clean):
+        if tok_clean in valid_parts_set:
+            return {
+                "raw": scan_text,
+                "clean_part": tok_clean,
+                "has_checksum": False,
+                "is_checksum_valid": None,
+                "is_in_master": True,
+            }
+        if len(tok_clean) >= 2:
+            candidate_base = tok_clean[:-1]
+            candidate_chk = tok_clean[-1]
+            expected_chk = calc_code39_checksum(candidate_base)
+            if expected_chk and expected_chk == candidate_chk and candidate_base in valid_parts_set:
+                return {
+                    "raw": scan_text,
+                    "clean_part": candidate_base,
+                    "has_checksum": True,
+                    "is_checksum_valid": True,
+                    "is_in_master": True,
+                }
+        if len(tok_clean) >= 2 and tok_clean[:-1] in valid_parts_set:
+            return {
+                "raw": scan_text,
+                "clean_part": tok_clean[:-1],
+                "has_checksum": True,
+                "is_checksum_valid": False,
+                "is_in_master": True,
+            }
+        return None
 
-    # 2. Check if last character is a mod-43 check digit
+    # 1. Direct / checksum match on full scan text
+    direct = _match_token(raw, norm_no_dash)
+    if direct:
+        return direct
+
+    # 2. Multi-token QR / barcode fallback (e.g. QR tag containing Part No + Qty + Lot)
+    tokens = [t.strip().strip("*") for t in re.split(r"[\s,|;/\r\n]+", raw) if t.strip()]
+    if len(tokens) > 1:
+        for tok in tokens:
+            tok_clean = tok.replace("-", "").replace(" ", "")
+            if len(tok_clean) < 5:
+                continue
+            matched = _match_token(tok, tok_clean)
+            if matched:
+                return matched
+
+    # 3. Check Mod-43 even if part is not in master
     if len(norm_no_dash) >= 2:
         candidate_base = norm_no_dash[:-1]
         candidate_chk = norm_no_dash[-1]
@@ -98,16 +136,6 @@ def parse_and_validate_part_scan(scan_text: str, valid_parts_set: set) -> dict:
                 "is_checksum_valid": True,
                 "is_in_master": (candidate_base in valid_parts_set),
             }
-
-    # 3. Fallback: try removing trailing char if candidate is known part
-    if len(norm_no_dash) >= 2 and norm_no_dash[:-1] in valid_parts_set:
-        return {
-            "raw": scan_text,
-            "clean_part": norm_no_dash[:-1],
-            "has_checksum": True,
-            "is_checksum_valid": False,  # checksum didn't match mod43 formula
-            "is_in_master": True,
-        }
 
     # 4. Return as-is
     return {
@@ -179,7 +207,12 @@ class LampDataManager:
 
     def init_db(self):
         """Initializes SQLite database tables for persistence."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=30000;")
+        except Exception:
+            pass
         cur = conn.cursor()
         # Table 1: Receive Batches (from Tag 1 or Receive History)
         cur.execute("""
@@ -772,6 +805,17 @@ class LampDataManager:
             box_status_msg = f"กล่องมาตรฐานตาม BOM: {expected_box_no} ({expected_box_name})"
 
         # 3. FIFO PO-Line Allocation & Remaining Check
+        # Cold-start safety guard: if local SQLite has no receive_batches yet, hydrate from Supabase first
+        try:
+            _chk_conn = sqlite3.connect(self.db_path, timeout=15)
+            _chk_rb = _chk_conn.execute("SELECT COUNT(*) FROM receive_batches;").fetchone()[0]
+            _chk_conn.close()
+            if _chk_rb == 0:
+                import supabase_client
+                supabase_client.ensure_initial_sync(force=True)
+        except Exception:
+            pass
+
         is_wait_po = (str(target_invoice or "").upper() == "WAIT_PO" or str(target_po or "").upper() == "WAIT_PO")
         allocated_po = 0
         allocated_line = 0
@@ -782,6 +826,9 @@ class LampDataManager:
             remark = "WAIT_PO"
         else:
             balance = self.get_po_line_balance(part_no=clean_part, invoice_no=target_invoice, po_no=target_po)
+            # If PO has multiple invoices and selected invoice doesn't contain this part, check other invoices in the same PO
+            if not balance and target_po and target_invoice:
+                balance = self.get_po_line_balance(part_no=clean_part, invoice_no=None, po_no=target_po)
             candidate_lines = [b for b in balance if b["remaining_qty"] > 0]
 
             if candidate_lines:
@@ -797,12 +844,32 @@ class LampDataManager:
                     allocated_po = balance[-1]["po_no"]
                     allocated_line = balance[-1]["line"]
                     allocated_inv = balance[-1]["invoice_no"]
+                    box_status_msg = f"⚠️ แพ็คครบ/เกินยอดรับใน PO {allocated_po} Line {allocated_line} แล้ว (OVERPACK) • {box_status_msg}"
+                else:
+                    po_hint = f" PO {target_po}" if target_po else ""
+                    box_status_msg = f"⚠️ ไม่พบ Part {clean_part} ใน{po_hint or 'รายการรับเข้า'} (บันทึกเป็น OVERPACK) • {box_status_msg}"
             remark = "OVERPACK" if is_overpack else "OK"
 
-        # 4. Save to Database
+        # 4. Save to Database (ensure autoincrement sequence is always past deleted_pack_scans tombstones!)
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            conn.execute("PRAGMA busy_timeout=30000;")
+        except Exception:
+            pass
         cur = conn.cursor()
+        try:
+            max_ps = cur.execute("SELECT COALESCE(MAX(id), 0) FROM pack_scans;").fetchone()[0] or 0
+            max_del = cur.execute("SELECT COALESCE(MAX(id), 0) FROM deleted_pack_scans;").fetchone()[0] or 0
+            safe_seq = max(max_ps, max_del)
+            if safe_seq > 0:
+                seq_row = cur.execute("SELECT seq FROM sqlite_sequence WHERE name = 'pack_scans';").fetchone()
+                if seq_row is None:
+                    cur.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('pack_scans', ?);", (safe_seq,))
+                elif (seq_row[0] or 0) < safe_seq:
+                    cur.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'pack_scans';", (safe_seq,))
+        except Exception:
+            pass
         cur.execute("""
             INSERT INTO pack_scans
             (timestamp, invoice_no, po_no, line, part_scan, part_no, part_name, box_scan, box_expected, is_box_valid, rack_no, qty, remark)
@@ -849,14 +916,25 @@ class LampDataManager:
             pass
 
         # Re-fetch updated line balance
-        updated_balance = self.get_po_line_balance(part_no=clean_part, invoice_no=allocated_inv)
         active_line_info = None
-        for b in updated_balance:
-            if b["po_no"] == allocated_po and b["line"] == allocated_line:
-                active_line_info = b
-                break
+        if is_wait_po:
+            updated_balance = self.get_po_line_balance(invoice_no="WAIT_PO", po_no="WAIT_PO")
+            for b in updated_balance:
+                if b["part_no"] == clean_part:
+                    active_line_info = b
+                    break
+        elif allocated_po:
+            updated_balance = self.get_po_line_balance(part_no=clean_part, invoice_no=allocated_inv or None, po_no=allocated_po)
+            for b in updated_balance:
+                if b["po_no"] == allocated_po and b["line"] == allocated_line:
+                    active_line_info = b
+                    break
 
-        rack_summary = self.get_rack_summary(rack_no=rack_no, po_no=allocated_po, invoice_no=allocated_inv)
+        rack_summary = self.get_rack_summary(
+            rack_no=rack_no,
+            po_no="WAIT_PO" if is_wait_po else (allocated_po or target_po),
+            invoice_no="WAIT_PO" if is_wait_po else (allocated_inv or target_invoice),
+        )
 
         return {
             "status": "WARN" if (is_overpack or not is_box_valid) else "SUCCESS",
@@ -1726,13 +1804,13 @@ class LampDataManager:
 
     def get_recent_scans(self, limit=50) -> list:
         """Returns the most recent pack scans."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15)
         cur = conn.cursor()
         cur.execute("""
             SELECT id, timestamp, invoice_no, po_no, line, part_scan, part_no, part_name,
                    box_scan, box_expected, is_box_valid, rack_no, qty, remark
             FROM pack_scans
-            ORDER BY id DESC
+            ORDER BY timestamp DESC, id DESC
             LIMIT ?
         """, (limit,))
         cols = [col[0] for col in cur.description]

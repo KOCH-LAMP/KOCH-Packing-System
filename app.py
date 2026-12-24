@@ -24,6 +24,12 @@ app = Flask(__name__, template_folder=os.path.join(BASE_DIR, "templates"))
 app.config['TEMPLATES_AUTO_RELOAD'] = True
 mgr = LampDataManager(workspace_dir=BASE_DIR)
 
+# Hydrate local SQLite from Supabase immediately on startup (prevents Render cold-start empty DB / ID collision)
+try:
+    supabase_client.ensure_initial_sync()
+except Exception as _init_sync_err:
+    print("[App] Initial Supabase sync notice:", _init_sync_err)
+
 # Initialize Supabase auto-sync in background (every 45 seconds)
 try:
     supabase_client.start_background_sync(interval_sec=45)
@@ -248,14 +254,8 @@ def pos_status_summary():
 
 
 def trigger_background_plan_sync(target_date=None):
-    """Triggers background synchronization to Plan Production (port 5000) non-blockingly."""
-    try:
-        import threading
-        d = target_date or datetime.date.today().strftime("%Y-%m-%d")
-        t = threading.Thread(target=mgr.sync_to_plan_production, kwargs={"target_date": d}, daemon=True)
-        t.start()
-    except Exception:
-        pass
+    """(DISABLED) Triggers background synchronization to Plan Production - disabled per user request."""
+    return
 
 
 def start_wms_periodic_sync():
@@ -279,23 +279,29 @@ def scan_pack():
     part_scan = data.get("part_scan", "").strip()
     box_scan = data.get("box_scan", "").strip()
     rack_no = data.get("rack_no", "").strip()
-    target_invoice = data.get("target_invoice")
-    target_po = data.get("target_po")
+    raw_invoice = data.get("target_invoice")
+    raw_po = data.get("target_po")
 
-    # Support combined "po|inv" or "WAIT_PO"
-    if str(target_po or "").upper() == "WAIT_PO" or str(target_invoice or "").upper() == "WAIT_PO":
+    target_po = None
+    target_invoice = None
+
+    # Support combined "po|inv", plain "po", "WAIT_PO", or "ALL"
+    if str(raw_po or "").strip().upper() == "WAIT_PO" or str(raw_invoice or "").strip().upper() == "WAIT_PO":
         target_po = "WAIT_PO"
         target_invoice = "WAIT_PO"
-    elif target_po and "|" in str(target_po):
-        pts = str(target_po).split("|")
-        target_po = pts[0] if pts[0] != "ALL" else None
-        if len(pts) > 1 and pts[1] != "ALL" and pts[1] != "-":
-            target_invoice = pts[1]
-    elif target_invoice and "|" in str(target_invoice):
-        pts = str(target_invoice).split("|")
-        target_po = pts[0] if pts[0] != "ALL" else None
-        if len(pts) > 1 and pts[1] != "ALL" and pts[1] != "-":
-            target_invoice = pts[1]
+    else:
+        combined = raw_po if (raw_po and "|" in str(raw_po)) else (raw_invoice if (raw_invoice and "|" in str(raw_invoice)) else None)
+        if combined:
+            pts = str(combined).split("|")
+            p0 = pts[0].strip()
+            p1 = pts[1].strip() if len(pts) > 1 else ""
+            target_po = p0 if p0 and p0.upper() != "ALL" else None
+            target_invoice = p1 if p1 and p1.upper() not in ("ALL", "-") else None
+        else:
+            if raw_po and str(raw_po).strip().upper() != "ALL":
+                target_po = str(raw_po).strip()
+            if raw_invoice and str(raw_invoice).strip().upper() not in ("ALL", "-") and str(raw_invoice).strip() != str(target_po or ""):
+                target_invoice = str(raw_invoice).strip()
 
     if not part_scan:
         return jsonify({"status": "ERROR", "message": "กรุณาสแกนบาร์โค้ด Part No."}), 400
@@ -1304,88 +1310,12 @@ def plan_production_status():
 
 @app.route("/api/sync_to_plan_production", methods=["GET", "POST"])
 def sync_to_plan_production_route():
-    """Preview (GET) or send (POST) daily packed quantities for target_date to Plan Production (port 5000)."""
-    import json
-    if request.method == "GET" or request.args.get("preview"):
-        target_date = request.args.get("date") or datetime.date.today().strftime("%Y-%m-%d")
-        preview_items = mgr.get_plan_production_preview(target_date=target_date)
-
-        # Check existing records in Plan Production to identify UPDATE vs CREATE
-        existing_records = []
-        try:
-            import urllib.request
-            req = urllib.request.urlopen("http://localhost:5000/api/production-records?process=Packing&include_unconfirmed=true", timeout=2)
-            if req.status == 200:
-                rec_data = json.loads(req.read().decode("utf-8"))
-                for r in rec_data.get("records", []):
-                    r_date = r.get("date", "")
-                    if target_date and r_date != target_date:
-                        continue
-                    existing_records.append(r)
-        except Exception:
-            pass
-
-        total_qty = 0
-        import re
-        for item in preview_items:
-            pkg = (item.get("package_no") or item.get("box") or "").strip().upper()
-            total_qty += item.get("total_qty", 0)
-            item["lamp_qty"] = item.get("total_qty", 0)
-
-            # Find matching record in Plan MST (exact, suffix alias, or assembly_items)
-            matches = [r for r in existing_records if is_same_package(r.get("package_no"), pkg, r)]
-            if matches:
-                manuals = [r for r in matches if not ("จากระบบ LAMP Packing" in (r.get("notes") or "") or "LAMP FG Pack" in (r.get("notes") or ""))]
-                m_rec = manuals[0] if manuals else matches[0]
-                rec_id = m_rec.get("id")
-                clean_notes = (m_rec.get("notes") or "").strip()
-                tag = re.search(r'\[LAMP Packing:\s*([\d\.]+)\s*ชิ้น\]', clean_notes)
-                is_pure_lamp = "จากระบบ LAMP Packing" in clean_notes or "LAMP FG Pack" in clean_notes
-
-                if is_pure_lamp and not tag:
-                    base_qty = 0.0
-                elif tag:
-                    base_qty = max(0.0, float(m_rec.get("fg_qty") or 0) - float(tag.group(1)))
-                else:
-                    base_qty = float(m_rec.get("fg_qty") or 0)
-
-                combined_qty = base_qty + item.get("total_qty", 0)
-                item["fg_qty"] = combined_qty
-                item["base_qty"] = base_qty
-                item["action"] = f"UPDATE (รวมยอด: {int(combined_qty)} ชิ้น)" if base_qty > 0 else "UPDATE"
-                item["record_id"] = rec_id
-                item["existing_package_no"] = m_rec.get("package_no")
-            else:
-                item["fg_qty"] = item.get("total_qty", 0)
-                item["base_qty"] = 0.0
-                item["action"] = "CREATE"
-                item["record_id"] = None
-
-        return jsonify({
-            "status": "SUCCESS",
-            "preview_items": preview_items,
-            "total_qty": total_qty,
-            "target_date": target_date
-        })
-
-    # POST method: Execute sync
-    data = request.get_json() or {}
-    target_date = data.get("date") or datetime.date.today().strftime("%Y-%m-%d")
-    plan_url = data.get("plan_url") or "http://localhost:5000"
-    res = mgr.sync_to_plan_production(target_date=target_date, plan_url=plan_url)
-    created = len([x for x in res.get("results", []) if "CREATE" in str(x.get("action"))])
-    updated = len([x for x in res.get("results", []) if "UPDATE" in str(x.get("action"))])
-    total_qty = sum(x.get("qty", 0) for x in res.get("results", []))
-    is_file = any("File Fallback" in str(x.get("action")) for x in res.get("results", []))
-
+    """(DISABLED) Sync to Plan Production - disabled per user request."""
     return jsonify({
-        "status": "SUCCESS" if res.get("success") else "ERROR",
-        "date": target_date,
-        "total_qty": total_qty,
-        "created_count": created,
-        "updated_count": updated,
-        "sync_method": "Direct File (production_records.json)" if is_file else "HTTP REST API (Port 5000)",
-        "results": res.get("results", [])
+        "status": "DISABLED",
+        "message": "ตัดการส่งข้อมูลตรงไปยัง Plan Production แล้วตามความต้องการของผู้ใช้งาน",
+        "synced_count": 0,
+        "results": []
     })
 
 

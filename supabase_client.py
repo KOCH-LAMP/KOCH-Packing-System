@@ -36,6 +36,120 @@ if "db.wwqijexgkicowmzvwqvy.supabase.co" in SUPABASE_URL:
 _last_sync_time = None
 _last_sync_status = "Not initialized"
 _sync_lock = threading.Lock()
+_pg_tombstone_initialized = False
+_SYNC_LOCK_FILE = os.path.join(BASE_DIR, ".supabase_sync.lock")
+
+
+def _get_sqlite_conn(timeout=30):
+    """Opens SQLite with WAL mode and busy_timeout to prevent 'database is locked' across Gunicorn workers."""
+    conn = sqlite3.connect(SQLITE_DB_PATH, timeout=timeout)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
+    except Exception:
+        pass
+    return conn
+
+
+def _chunked(items, size=500):
+    lst = list(items)
+    for i in range(0, len(lst), size):
+        yield lst[i:i + size]
+
+
+def _sync_sqlite_sequences(s_cur):
+    """
+    Advances SQLite AUTOINCREMENT sequence for pack_scans past both
+    MAX(pack_scans.id) AND MAX(deleted_pack_scans.id).
+    Prevents newly scanned items from ever receiving a tombstoned or historical ID.
+    """
+    try:
+        s_cur.execute("SELECT COALESCE(MAX(id), 0) FROM pack_scans;")
+        max_ps = s_cur.fetchone()[0] or 0
+        s_cur.execute("SELECT COALESCE(MAX(id), 0) FROM deleted_pack_scans;")
+        max_del = s_cur.fetchone()[0] or 0
+        safe_seq = max(max_ps, max_del)
+        if safe_seq > 0:
+            s_cur.execute("SELECT seq FROM sqlite_sequence WHERE name = 'pack_scans';")
+            row = s_cur.fetchone()
+            if row is None:
+                s_cur.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('pack_scans', ?);", (safe_seq,))
+            elif (row[0] or 0) < safe_seq:
+                s_cur.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'pack_scans';", (safe_seq,))
+    except Exception as e:
+        print(f"[SupabaseClient] Notice updating sqlite_sequence: {e}")
+
+
+class _CrossProcessSyncLock:
+    """Thread + cross-process file lock so multi-worker Gunicorn servers never collide during sync."""
+    def __init__(self, lock_path=_SYNC_LOCK_FILE):
+        self.lock_path = lock_path
+        self._fh = None
+
+    def __enter__(self):
+        _sync_lock.acquire()
+        try:
+            self._fh = open(self.lock_path, "a+")
+            if os.name != "nt":
+                import fcntl
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            pass
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if self._fh:
+                if os.name != "nt":
+                    import fcntl
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+                self._fh.close()
+                self._fh = None
+        except Exception:
+            pass
+        finally:
+            _sync_lock.release()
+
+
+def _ensure_pg_deleted_pack_scans(p_cur):
+    """Ensures public.deleted_pack_scans exists on Supabase with RLS enabled and public API access denied."""
+    if _pg_tombstone_initialized:
+        return
+    p_cur.execute("""
+        SELECT rowsecurity
+        FROM pg_tables
+        WHERE schemaname = 'public' AND tablename = 'deleted_pack_scans';
+    """)
+    row = p_cur.fetchone()
+    if row and row[0]:
+        return
+    p_cur.execute("""
+        CREATE TABLE IF NOT EXISTS public.deleted_pack_scans (
+            id BIGINT PRIMARY KEY,
+            deleted_at TEXT
+        );
+        ALTER TABLE public.deleted_pack_scans ENABLE ROW LEVEL SECURITY;
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
+               AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_policies
+                    WHERE schemaname = 'public'
+                      AND tablename = 'deleted_pack_scans'
+                      AND policyname = 'Deny direct public API access'
+                ) THEN
+                    CREATE POLICY "Deny direct public API access"
+                        ON public.deleted_pack_scans
+                        FOR ALL
+                        TO anon, authenticated
+                        USING (false)
+                        WITH CHECK (false);
+                END IF;
+                REVOKE ALL ON TABLE public.deleted_pack_scans FROM anon, authenticated;
+            END IF;
+        END $$;
+    """)
 
 
 def get_supabase_conn(timeout=6):
@@ -62,7 +176,7 @@ def test_supabase_connection():
 
 def get_sync_status():
     """Returns the current synchronization status and record counts."""
-    global _last_sync_time, _last_sync_status
+    global _last_sync_time, _last_sync_status, _pg_tombstone_initialized
 
     status = {
         "configured": bool(SUPABASE_URL),
@@ -77,7 +191,7 @@ def get_sync_status():
 
     # 1. Local counts
     try:
-        s_conn = sqlite3.connect(SQLITE_DB_PATH)
+        s_conn = _get_sqlite_conn(timeout=10)
         s_cur = s_conn.cursor()
         s_cur.execute("SELECT COUNT(*) FROM receive_batches;")
         status["local"]["receive_batches"] = s_cur.fetchone()[0]
@@ -116,11 +230,11 @@ def sync_all(direction="bidirectional"):
     Synchronizes receive_batches and pack_scans between SQLite and Supabase.
     direction: 'bidirectional', 'push_to_cloud', or 'pull_from_cloud'
     """
-    global _last_sync_time, _last_sync_status
+    global _last_sync_time, _last_sync_status, _pg_tombstone_initialized
 
-    with _sync_lock:
+    with _CrossProcessSyncLock():
         try:
-            s_conn = sqlite3.connect(SQLITE_DB_PATH)
+            s_conn = _get_sqlite_conn(timeout=30)
             s_conn.row_factory = sqlite3.Row
             s_cur = s_conn.cursor()
 
@@ -152,13 +266,15 @@ def sync_all(direction="bidirectional"):
                     if (r[1] and r[1] not in cloud_rb_grns) or (not r[1] and r[0] not in cloud_rb_ids)
                 ]
                 if missing_in_cloud_ids:
-                    placeholders = ",".join("?" for _ in missing_in_cloud_ids)
-                    s_cur.execute(f"""
-                        SELECT timestamp, grn, receive_date, invoice_no, po_no, line, 
-                               part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan 
-                        FROM receive_batches WHERE id IN ({placeholders})
-                    """, missing_in_cloud_ids)
-                    rows_to_push = s_cur.fetchall()
+                    rows_to_push = []
+                    for chunk in _chunked(missing_in_cloud_ids, 500):
+                        placeholders = ",".join("?" for _ in chunk)
+                        s_cur.execute(f"""
+                            SELECT timestamp, grn, receive_date, invoice_no, po_no, line, 
+                                   part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan 
+                            FROM receive_batches WHERE id IN ({placeholders})
+                        """, chunk)
+                        rows_to_push.extend(s_cur.fetchall())
                     if rows_to_push:
                         p_sql = """
                             INSERT INTO receive_batches 
@@ -227,12 +343,7 @@ def sync_all(direction="bidirectional"):
                     deleted_at TEXT
                 );
             """)
-            p_cur.execute("""
-                CREATE TABLE IF NOT EXISTS deleted_pack_scans (
-                    id BIGINT PRIMARY KEY,
-                    deleted_at TEXT
-                );
-            """)
+            _ensure_pg_deleted_pack_scans(p_cur)
 
             s_cur.execute("SELECT id FROM deleted_pack_scans;")
             local_del_ids = set(r[0] for r in s_cur.fetchall())
@@ -261,8 +372,9 @@ def sync_all(direction="bidirectional"):
                     "INSERT OR IGNORE INTO deleted_pack_scans (id, deleted_at) VALUES (?, ?)",
                     s_del_tuples
                 )
-                del_placeholders = ",".join("?" for _ in missing_in_local_del)
-                s_cur.execute(f"DELETE FROM pack_scans WHERE id IN ({del_placeholders})", list(missing_in_local_del))
+                for chunk in _chunked(missing_in_local_del, 500):
+                    del_placeholders = ",".join("?" for _ in chunk)
+                    s_cur.execute(f"DELETE FROM pack_scans WHERE id IN ({del_placeholders})", chunk)
                 s_conn.commit()
 
             all_del_ids = local_del_ids | cloud_del_ids
@@ -270,8 +382,9 @@ def sync_all(direction="bidirectional"):
             # Ensure any tombstoned record is cleaned from pack_scans on both sides
             if all_del_ids:
                 p_cur.execute("DELETE FROM pack_scans WHERE id = ANY(%s)", (list(all_del_ids),))
-                del_p = ",".join("?" for _ in all_del_ids)
-                s_cur.execute(f"DELETE FROM pack_scans WHERE id IN ({del_p})", list(all_del_ids))
+                for chunk in _chunked(all_del_ids, 500):
+                    del_p = ",".join("?" for _ in chunk)
+                    s_cur.execute(f"DELETE FROM pack_scans WHERE id IN ({del_p})", chunk)
                 s_conn.commit()
 
             # ------------------------------------------------------------------
@@ -289,14 +402,16 @@ def sync_all(direction="bidirectional"):
             if direction in ("bidirectional", "push_to_cloud"):
                 missing_in_cloud_ps = (local_ps_ids - cloud_ps_ids) - all_del_ids
                 if missing_in_cloud_ps:
-                    placeholders = ",".join("?" for _ in missing_in_cloud_ps)
-                    s_cur.execute(f"""
-                        SELECT id, timestamp, invoice_no, po_no, line, part_scan, 
-                               part_no, part_name, box_scan, box_expected, is_box_valid, 
-                               rack_no, qty, remark 
-                        FROM pack_scans WHERE id IN ({placeholders})
-                    """, list(missing_in_cloud_ps))
-                    rows_to_push = s_cur.fetchall()
+                    rows_to_push = []
+                    for chunk in _chunked(missing_in_cloud_ps, 500):
+                        placeholders = ",".join("?" for _ in chunk)
+                        s_cur.execute(f"""
+                            SELECT id, timestamp, invoice_no, po_no, line, part_scan, 
+                                   part_no, part_name, box_scan, box_expected, is_box_valid, 
+                                   rack_no, qty, remark 
+                            FROM pack_scans WHERE id IN ({placeholders})
+                        """, chunk)
+                        rows_to_push.extend(s_cur.fetchall())
                     if rows_to_push:
                         p_sql = """
                             INSERT INTO pack_scans 
@@ -362,15 +477,25 @@ def sync_all(direction="bidirectional"):
                             "UPDATE pack_scans SET qty = ?, rack_no = ?, timestamp = ? WHERE id = ?",
                             (c_qty, c_rack, c_ts, cid)
                         )
+            # Advance SQLite autoincrement sequence past both pack_scans AND deleted_pack_scans max IDs
+            _sync_sqlite_sequences(s_cur)
             s_conn.commit()
 
-            # Fix sequences in postgres
+            # Fix sequences in postgres (must be >= MAX of both pack_scans and deleted_pack_scans)
             p_cur.execute("""
                 SELECT setval('receive_batches_id_seq', COALESCE((SELECT MAX(id) FROM receive_batches), 1), true);
-                SELECT setval('pack_scans_id_seq', COALESCE((SELECT MAX(id) FROM pack_scans), 1), true);
+                SELECT setval(
+                    'pack_scans_id_seq',
+                    GREATEST(
+                        COALESCE((SELECT MAX(id) FROM pack_scans), 1),
+                        COALESCE((SELECT MAX(id) FROM deleted_pack_scans), 1)
+                    ),
+                    true
+                );
             """)
 
             p_conn.commit()
+            _pg_tombstone_initialized = True
             p_conn.close()
             s_conn.close()
 
@@ -510,7 +635,7 @@ def record_deleted_pack_scans(scan_ids):
 
     # 1. Local SQLite
     try:
-        s_conn = sqlite3.connect(SQLITE_DB_PATH)
+        s_conn = _get_sqlite_conn(timeout=15)
         s_cur = s_conn.cursor()
         s_cur.execute("""
             CREATE TABLE IF NOT EXISTS deleted_pack_scans (
@@ -522,8 +647,10 @@ def record_deleted_pack_scans(scan_ids):
             "INSERT OR IGNORE INTO deleted_pack_scans (id, deleted_at) VALUES (?, ?)",
             [(x, now_str) for x in clean_ids]
         )
-        placeholders = ",".join("?" for _ in clean_ids)
-        s_cur.execute(f"DELETE FROM pack_scans WHERE id IN ({placeholders})", clean_ids)
+        for chunk in _chunked(clean_ids, 500):
+            placeholders = ",".join("?" for _ in chunk)
+            s_cur.execute(f"DELETE FROM pack_scans WHERE id IN ({placeholders})", chunk)
+        _sync_sqlite_sequences(s_cur)
         s_conn.commit()
         s_conn.close()
     except Exception as e:
@@ -531,15 +658,11 @@ def record_deleted_pack_scans(scan_ids):
 
     # 2. Supabase Cloud (async worker)
     def _worker():
+        global _pg_tombstone_initialized
         try:
             p_conn = get_supabase_conn(timeout=5)
             p_cur = p_conn.cursor()
-            p_cur.execute("""
-                CREATE TABLE IF NOT EXISTS deleted_pack_scans (
-                    id BIGINT PRIMARY KEY,
-                    deleted_at TEXT
-                );
-            """)
+            _ensure_pg_deleted_pack_scans(p_cur)
             extras.execute_batch(
                 p_cur,
                 "INSERT INTO deleted_pack_scans (id, deleted_at) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
@@ -547,6 +670,7 @@ def record_deleted_pack_scans(scan_ids):
             )
             p_cur.execute("DELETE FROM pack_scans WHERE id = ANY(%s)", (clean_ids,))
             p_conn.commit()
+            _pg_tombstone_initialized = True
             p_conn.close()
         except Exception as e:
             print(f"[SupabaseClient] Error recording tombstones in Supabase: {e}")
@@ -573,9 +697,39 @@ def async_delete_receive_batch(batch_id):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def ensure_initial_sync(force=False):
+    """
+    Ensures local SQLite is hydrated from Supabase immediately on startup
+    (critical for Render Free Tier cold starts where SQLite starts empty).
+    Safe across multi-worker Gunicorn processes via _CrossProcessSyncLock.
+    """
+    try:
+        if not force:
+            s_conn = _get_sqlite_conn(timeout=10)
+            s_cur = s_conn.cursor()
+            s_cur.execute("SELECT COUNT(*) FROM receive_batches;")
+            rb_cnt = s_cur.fetchone()[0] or 0
+            s_cur.execute("SELECT COUNT(*) FROM pack_scans;")
+            ps_cnt = s_cur.fetchone()[0] or 0
+            _sync_sqlite_sequences(s_cur)
+            s_conn.commit()
+            s_conn.close()
+            if rb_cnt > 0 and ps_cnt > 0:
+                return {"success": True, "skipped": True, "message": "Local DB already populated"}
+        return sync_all(direction="pull_from_cloud")
+    except Exception as e:
+        print(f"[SupabaseClient] Initial sync notice: {e}")
+        return {"success": False, "error": str(e)}
+
+
 def start_background_sync(interval_sec=60):
-    """Starts a background periodic auto-sync worker thread."""
+    """Starts a background periodic auto-sync worker thread with immediate initial hydration."""
     def _worker():
+        # Run immediate sync right away (do NOT wait 45s on cold start!)
+        try:
+            sync_all(direction="bidirectional")
+        except Exception:
+            pass
         while True:
             time.sleep(interval_sec)
             try:
