@@ -18,7 +18,7 @@ except ImportError:
     HAS_PSYCOPG2 = False
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SQLITE_DB_PATH = os.path.join(BASE_DIR, "lamp_system.db")
+SQLITE_DB_PATH = "/tmp/lamp_system.db" if os.environ.get("RENDER") else os.path.join(BASE_DIR, "lamp_system.db")
 
 # Default Supabase PostgreSQL Pooler URI (IPv4 compatible, Port 5432 session or 6543 transaction)
 DEFAULT_SUPABASE_URL = "postgresql://postgres.wwqijexgkicowmzvwqvy:KOCH-LAMP123@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres"
@@ -37,14 +37,13 @@ _last_sync_time = None
 _last_sync_status = "Not initialized"
 _sync_lock = threading.Lock()
 _pg_tombstone_initialized = False
-_SYNC_LOCK_FILE = os.path.join(BASE_DIR, ".supabase_sync.lock")
+_SYNC_LOCK_FILE = "/tmp/.lamp_supabase_sync.lock" if os.environ.get("RENDER") else os.path.join(BASE_DIR, ".supabase_sync.lock")
 
 
 def _get_sqlite_conn(timeout=30):
-    """Opens SQLite with WAL mode and busy_timeout to prevent 'database is locked' across Gunicorn workers."""
+    """Opens SQLite with busy_timeout (uses standard DELETE journal to avoid WAL -shm disk I/O errors on Render/OneDrive)."""
     conn = sqlite3.connect(SQLITE_DB_PATH, timeout=timeout)
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=30000;")
     except Exception:
         pass
@@ -82,22 +81,39 @@ def _sync_sqlite_sequences(s_cur):
 
 class _CrossProcessSyncLock:
     """Thread + cross-process file lock so multi-worker Gunicorn servers never collide during sync."""
-    def __init__(self, lock_path=_SYNC_LOCK_FILE):
+    def __init__(self, lock_path=_SYNC_LOCK_FILE, blocking=True):
         self.lock_path = lock_path
+        self.blocking = blocking
         self._fh = None
+        self.acquired = False
 
     def __enter__(self):
-        _sync_lock.acquire()
+        if not _sync_lock.acquire(blocking=self.blocking):
+            self.acquired = False
+            return self
         try:
             self._fh = open(self.lock_path, "a+")
             if os.name != "nt":
                 import fcntl
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+                flags = fcntl.LOCK_EX if self.blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(self._fh.fileno(), flags)
+            self.acquired = True
+        except BlockingIOError:
+            self.acquired = False
+            try:
+                if self._fh:
+                    self._fh.close()
+                    self._fh = None
+            except Exception:
+                pass
+            _sync_lock.release()
         except Exception:
-            pass
+            self.acquired = True
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        if not self.acquired:
+            return
         try:
             if self._fh:
                 if os.name != "nt":
@@ -108,6 +124,7 @@ class _CrossProcessSyncLock:
         except Exception:
             pass
         finally:
+            self.acquired = False
             _sync_lock.release()
 
 
@@ -152,11 +169,19 @@ def _ensure_pg_deleted_pack_scans(p_cur):
     """)
 
 
-def get_supabase_conn(timeout=6):
-    """Establishes a connection to Supabase PostgreSQL."""
+def get_supabase_conn(timeout=6, statement_timeout_ms=25000):
+    """Establishes a connection to Supabase PostgreSQL with statement timeout and TCP keepalives."""
     if not HAS_PSYCOPG2:
         raise RuntimeError("psycopg2-binary is not installed")
-    return psycopg2.connect(SUPABASE_URL, connect_timeout=timeout)
+    return psycopg2.connect(
+        SUPABASE_URL,
+        connect_timeout=timeout,
+        keepalives=1,
+        keepalives_idle=15,
+        keepalives_interval=5,
+        keepalives_count=3,
+        options=f"-c statement_timeout={int(statement_timeout_ms)}",
+    )
 
 
 def test_supabase_connection():
@@ -225,20 +250,28 @@ def get_sync_status():
     return status
 
 
-def sync_all(direction="bidirectional"):
+def sync_all(direction="bidirectional", blocking=True):
     """
     Synchronizes receive_batches and pack_scans between SQLite and Supabase.
     direction: 'bidirectional', 'push_to_cloud', or 'pull_from_cloud'
     """
     global _last_sync_time, _last_sync_status, _pg_tombstone_initialized
 
-    with _CrossProcessSyncLock():
+    with _CrossProcessSyncLock(blocking=blocking) as lock:
+        if not lock.acquired:
+            return {
+                "success": True,
+                "skipped": True,
+                "message": "ซิงค์กำลังทำงานอยู่ในโปรเซสอื่น"
+            }
+        s_conn = None
+        p_conn = None
         try:
             s_conn = _get_sqlite_conn(timeout=30)
             s_conn.row_factory = sqlite3.Row
             s_cur = s_conn.cursor()
 
-            p_conn = get_supabase_conn(timeout=10)
+            p_conn = get_supabase_conn(timeout=10, statement_timeout_ms=25000)
             p_cur = p_conn.cursor()
 
             pushed_batches = 0
@@ -496,8 +529,6 @@ def sync_all(direction="bidirectional"):
 
             p_conn.commit()
             _pg_tombstone_initialized = True
-            p_conn.close()
-            s_conn.close()
 
             _last_sync_time = datetime.datetime.now()
             _last_sync_status = f"สำเร็จ (ส่งขึ้นคลาวด์: {pushed_scans + pushed_batches}, ดึงลงมา: {pulled_scans + pulled_batches})"
@@ -517,6 +548,17 @@ def sync_all(direction="bidirectional"):
                 "error": str(e),
                 "message": _last_sync_status
             }
+        finally:
+            try:
+                if p_conn is not None:
+                    p_conn.close()
+            except Exception:
+                pass
+            try:
+                if s_conn is not None:
+                    s_conn.close()
+            except Exception:
+                pass
 
 
 def async_push_pack_scan(scan_dict):
@@ -723,17 +765,17 @@ def ensure_initial_sync(force=False):
 
 
 def start_background_sync(interval_sec=60):
-    """Starts a background periodic auto-sync worker thread with immediate initial hydration."""
+    """Starts a background periodic auto-sync worker thread with immediate non-blocking initial hydration."""
     def _worker():
         # Run immediate sync right away (do NOT wait 45s on cold start!)
         try:
-            sync_all(direction="bidirectional")
+            sync_all(direction="bidirectional", blocking=False)
         except Exception:
             pass
         while True:
             time.sleep(interval_sec)
             try:
-                sync_all(direction="bidirectional")
+                sync_all(direction="bidirectional", blocking=False)
             except Exception:
                 pass
     t = threading.Thread(target=_worker, daemon=True, name="SupabaseAutoSyncWorker")

@@ -21,7 +21,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "lamp_system.db")
+DB_PATH = "/tmp/lamp_system.db" if os.environ.get("RENDER") else os.path.join(BASE_DIR, "lamp_system.db")
 
 # System go-live start date (only use receive data from this date onwards)
 SYSTEM_START_DATE = datetime.date(2026, 10, 8)
@@ -209,7 +209,8 @@ class LampDataManager:
         """Initializes SQLite database tables for persistence."""
         conn = sqlite3.connect(self.db_path, timeout=30)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            # Use standard DELETE rollback journal (avoids WAL -shm mmap 'disk I/O error' on Render overlayfs & OneDrive)
+            conn.execute("PRAGMA journal_mode=DELETE;")
             conn.execute("PRAGMA busy_timeout=30000;")
         except Exception:
             pass
@@ -538,7 +539,7 @@ class LampDataManager:
                     target_inv = "PENDING"
                     is_linked = False
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         cur.execute("SELECT 1 FROM receive_batches WHERE grn = ?", (grn,))
         if cur.fetchone():
@@ -607,7 +608,7 @@ class LampDataManager:
         """
         Retrieves recent receive scans with status filtering (PENDING / LINKED / ALL).
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         query = """
             SELECT id, timestamp, grn, receive_date, invoice_no, po_no, line, part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan
@@ -652,7 +653,7 @@ class LampDataManager:
 
     def get_pending_receives_summary(self) -> dict:
         """Counts how many receive batches and units are pending PO linkage."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         cur.execute("""
             SELECT COUNT(*), COALESCE(SUM(qty_received), 0)
@@ -667,7 +668,7 @@ class LampDataManager:
         """Links selected receive batch IDs to a specified PO No, Line, and Invoice No."""
         if not batch_ids:
             return {"status": "ERROR", "message": "ไม่ได้เลือกรายการรับเข้า"}
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         placeholders = ",".join("?" for _ in batch_ids)
         cur.execute(f"""
@@ -689,7 +690,7 @@ class LampDataManager:
 
     def auto_link_receive_fifo(self, batch_ids: list = None) -> dict:
         """Automatically assigns POs to pending receive batches using FIFO rule."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         if batch_ids:
             placeholders = ",".join("?" for _ in batch_ids)
@@ -967,7 +968,7 @@ class LampDataManager:
         Supports filtering by invoice_no, po_no, and part_no.
         """
         if str(invoice_no or "").upper() == "WAIT_PO" or str(po_no or "").upper() == "WAIT_PO":
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             cur = conn.cursor()
             cur.execute("""
                 SELECT part_no, part_name, SUM(qty_received) as total_received
@@ -1025,7 +1026,7 @@ class LampDataManager:
                 })
             return results
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         # Query total received by (invoice_no, po_no, line, part_no) (deduplicating by GRN to prevent double count)
         where_conds = ["(po_no IS NOT NULL AND po_no > 0 AND invoice_no != 'PENDING' AND invoice_no != '')"]
@@ -1139,7 +1140,7 @@ class LampDataManager:
         Summarizes carton box usage from actual pack scans.
         Supports filtering by invoice_no and po_no.
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         query = """
             SELECT box_expected, COUNT(*) as qty
@@ -1206,7 +1207,7 @@ class LampDataManager:
         - Last scanned item in this rack
         - Overview of all other racks with their current totals
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         target_rack = str(rack_no or "").strip()
@@ -1316,7 +1317,7 @@ class LampDataManager:
 
     def get_rack_detail_scans(self, rack_no: str, limit=100) -> list:
         """Returns individual scan records for a specific Rack."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         target_rack = str(rack_no or "").strip()
         cur.execute("""
@@ -1335,7 +1336,7 @@ class LampDataManager:
         """
         Returns full detailed breakdown of each Rack and the specific Parts stored in each Rack.
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         where_clauses = ["1=1"]
@@ -1447,7 +1448,7 @@ class LampDataManager:
         Supplier Name: THAI KOITO CO.,LTD.
         Table Columns: No., Rack No, PO. No., Line, Part No., Part Name, Invoice Q'ty, Dom Q'ty, Exp Q'ty, Delivery QTY, Remark
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         where_clauses = ["1=1"]
@@ -1820,7 +1821,7 @@ class LampDataManager:
 
     def delete_pack_scan(self, scan_id: int) -> dict:
         """Deletes a pack scan record by ID."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         cur.execute("SELECT id, part_no, qty, invoice_no, po_no, line FROM pack_scans WHERE id = ?", (scan_id,))
         row = cur.fetchone()
@@ -1844,7 +1845,7 @@ class LampDataManager:
 
     def delete_last_pack_scan(self, target_invoice: str = None) -> dict:
         """Deletes the most recent pack scan (Undo last scan)."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         query = "SELECT id, part_no, po_no, line FROM pack_scans"
         params = []
@@ -1875,7 +1876,7 @@ class LampDataManager:
 
     def edit_pack_scan(self, scan_id: int, **fields) -> dict:
         """Updates fields of a pack scan record."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         cur.execute("SELECT id, part_no FROM pack_scans WHERE id = ?", (scan_id,))
         row = cur.fetchone()
@@ -1913,7 +1914,7 @@ class LampDataManager:
         if old_rack.lower() == new_rack.lower():
             return {"status": "WARN", "message": "หมายเลข Rack เดิมและใหม่ตรงกัน ไม่มีการเปลี่ยนแปลง"}
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         where_clauses = ["(rack_no = ? OR (rack_no IS NULL AND ? = ''))"]
@@ -1957,7 +1958,7 @@ class LampDataManager:
         if not rack:
             return {"status": "ERROR", "message": "กรุณาระบุหมายเลข Rack"}
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         where_clauses = ["(rack_no = ? OR (rack_no IS NULL AND ? = ''))"]
@@ -2007,7 +2008,7 @@ class LampDataManager:
         if not rack or not part:
             return {"status": "ERROR", "message": "กรุณาระบุ Rack No และ Part No"}
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         where_clauses = ["rack_no = ?", "part_no = ?"]
@@ -2097,7 +2098,7 @@ class LampDataManager:
         if not rack or not part:
             return {"status": "ERROR", "message": "กรุณาระบุ Rack No และ Part No"}
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         where_clauses = ["rack_no = ?", "part_no = ?"]
@@ -2144,7 +2145,7 @@ class LampDataManager:
         """Deletes one or more receive batches by ID list."""
         if not batch_ids:
             return {"status": "ERROR", "message": "ไม่ได้ระบุรายการที่ต้องการลบ"}
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         clean_ids = [int(x) for x in batch_ids if str(x).isdigit()]
         if not clean_ids:
@@ -2170,7 +2171,7 @@ class LampDataManager:
 
     def edit_receive_batch(self, batch_id: int, **fields) -> dict:
         """Updates fields of a receive batch record."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         cur.execute("SELECT id FROM receive_batches WHERE id = ?", (batch_id,))
         if not cur.fetchone():
@@ -2209,7 +2210,7 @@ class LampDataManager:
             line_count, completed_lines, pending_lines,
             lines: list of line-by-line breakdown (if single PO queried).
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         where_clauses = ["r.po_no IS NOT NULL", "r.po_no > 0"]
@@ -2346,7 +2347,7 @@ class LampDataManager:
         and real-time completion status (COMPLETED / IN_PROGRESS / PENDING).
         Supports filtering out completed POs (exclude_completed=True or status_filter='pending').
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         cur.execute("""
             WITH line_rec AS (
@@ -2478,7 +2479,7 @@ class LampDataManager:
 
     def get_invoices_list(self) -> list:
         """Returns sorted list of distinct invoice numbers with summary count."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         cur.execute("""
             SELECT invoice_no, COUNT(*) as cnt, SUM(qty_received) as total_qty
@@ -2549,7 +2550,6 @@ class LampDataManager:
         try:
             conn = sqlite3.connect(self.db_path, timeout=30)
             try:
-                conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA busy_timeout=30000;")
             except Exception:
                 pass
@@ -2699,7 +2699,7 @@ class LampDataManager:
         Columns: No., Invoice No., Po No., Line, Part No., Part Name, QTY, Delivery Note, Rack No., Remark
         Signatures: KOCH Team, Transport Team, MLYA Team
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         where_clauses = ["1=1"]
@@ -3030,7 +3030,7 @@ class LampDataManager:
         Retrieves Delivery Note (DN) summary grouped by PO Line / Part No.
         Matching 'DN' sheet from '5. Delivery trip sheet for lamp.xlsx' (30 lines, 1,502 pcs).
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
 
         query = """
@@ -3358,7 +3358,7 @@ class LampDataManager:
             timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             target_filepath = os.path.join(self.workspace_dir, f"Delivery trip sheet for lamp_{invoice_no}_{timestamp_str}.xlsx")
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         cur = conn.cursor()
         cur.execute("""
             SELECT id, rack_no, part_scan, part_no, part_name, qty, po_no, line, invoice_no
@@ -3512,7 +3512,7 @@ class LampDataManager:
 
         pkg_map = {p.get("package_no"): p for p in master_pkgs if p.get("package_no")}
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         c = conn.cursor()
         query = """
             SELECT date(timestamp) as s_date, box_expected, COUNT(*) as scan_count, SUM(qty) as total_qty
