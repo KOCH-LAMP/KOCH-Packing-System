@@ -24,17 +24,11 @@ app = Flask(__name__, template_folder=os.path.join(BASE_DIR, "templates"))
 app.config['TEMPLATES_AUTO_RELOAD'] = True
 mgr = LampDataManager(workspace_dir=BASE_DIR)
 
-# Hydrate local SQLite from Supabase immediately on startup (prevents Render cold-start empty DB / ID collision)
-try:
-    supabase_client.ensure_initial_sync()
-except Exception as _init_sync_err:
-    print("[App] Initial Supabase sync notice:", _init_sync_err)
-
-# Initialize Supabase auto-sync in background (every 45 seconds)
+# Initialize Supabase auto-sync in background (runs immediate t=0s pull in daemon thread so Gunicorn boots fast!)
 try:
     supabase_client.start_background_sync(interval_sec=45)
-except Exception:
-    pass
+except Exception as _bg_sync_err:
+    print("[App] Background Supabase sync notice:", _bg_sync_err)
 
 # Cloudflare HTTPS Tunnel controller for secure camera access
 CLOUDFLARE_URL = None

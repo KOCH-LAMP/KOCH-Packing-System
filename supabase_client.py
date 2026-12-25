@@ -271,7 +271,7 @@ def sync_all(direction="bidirectional", blocking=True):
             s_conn.row_factory = sqlite3.Row
             s_cur = s_conn.cursor()
 
-            p_conn = get_supabase_conn(timeout=10, statement_timeout_ms=25000)
+            p_conn = get_supabase_conn(timeout=10, statement_timeout_ms=60000)
             p_cur = p_conn.cursor()
 
             pushed_batches = 0
@@ -287,85 +287,116 @@ def sync_all(direction="bidirectional", blocking=True):
             local_rb_grns = set(r[1] for r in local_rb_rows if r[1])
             local_rb_ids = set(r[0] for r in local_rb_rows)
 
-            p_cur.execute("SELECT id, grn FROM receive_batches;")
-            cloud_rb_rows = p_cur.fetchall()
-            cloud_rb_grns = set(r[1] for r in cloud_rb_rows if r[1])
-            cloud_rb_ids = set(r[0] for r in cloud_rb_rows)
+            if not local_rb_rows and direction in ("bidirectional", "pull_from_cloud"):
+                # Fast cold-start path: single query pull without passing huge ANY(%s) array
+                p_cur.execute("""
+                    SELECT timestamp, grn, receive_date, invoice_no, po_no, line, 
+                           part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan 
+                    FROM receive_batches;
+                """)
+                rows_to_pull = p_cur.fetchall()
+                if rows_to_pull:
+                    s_cur.executemany("""
+                        INSERT INTO receive_batches 
+                        (timestamp, grn, receive_date, invoice_no, po_no, line, 
+                         part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (grn) DO UPDATE SET
+                            timestamp = EXCLUDED.timestamp,
+                            receive_date = EXCLUDED.receive_date,
+                            invoice_no = EXCLUDED.invoice_no,
+                            po_no = EXCLUDED.po_no,
+                            line = EXCLUDED.line,
+                            part_no = EXCLUDED.part_no,
+                            part_name = EXCLUDED.part_name,
+                            qty_received = EXCLUDED.qty_received,
+                            kanban = EXCLUDED.kanban,
+                            lot = EXCLUDED.lot,
+                            rack_no = EXCLUDED.rack_no,
+                            raw_scan = EXCLUDED.raw_scan;
+                    """, rows_to_pull)
+                    s_conn.commit()
+                    pulled_batches = len(rows_to_pull)
+            else:
+                p_cur.execute("SELECT id, grn FROM receive_batches;")
+                cloud_rb_rows = p_cur.fetchall()
+                cloud_rb_grns = set(r[1] for r in cloud_rb_rows if r[1])
+                cloud_rb_ids = set(r[0] for r in cloud_rb_rows)
 
-            # Push missing to cloud
-            if direction in ("bidirectional", "push_to_cloud"):
-                missing_in_cloud_ids = [
-                    r[0] for r in local_rb_rows 
-                    if (r[1] and r[1] not in cloud_rb_grns) or (not r[1] and r[0] not in cloud_rb_ids)
-                ]
-                if missing_in_cloud_ids:
-                    rows_to_push = []
-                    for chunk in _chunked(missing_in_cloud_ids, 500):
-                        placeholders = ",".join("?" for _ in chunk)
-                        s_cur.execute(f"""
+                # Push missing to cloud
+                if direction in ("bidirectional", "push_to_cloud"):
+                    missing_in_cloud_ids = [
+                        r[0] for r in local_rb_rows 
+                        if (r[1] and r[1] not in cloud_rb_grns) or (not r[1] and r[0] not in cloud_rb_ids)
+                    ]
+                    if missing_in_cloud_ids:
+                        rows_to_push = []
+                        for chunk in _chunked(missing_in_cloud_ids, 500):
+                            placeholders = ",".join("?" for _ in chunk)
+                            s_cur.execute(f"""
+                                SELECT timestamp, grn, receive_date, invoice_no, po_no, line, 
+                                       part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan 
+                                FROM receive_batches WHERE id IN ({placeholders})
+                            """, chunk)
+                            rows_to_push.extend(s_cur.fetchall())
+                        if rows_to_push:
+                            p_sql = """
+                                INSERT INTO receive_batches 
+                                (timestamp, grn, receive_date, invoice_no, po_no, line, 
+                                 part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (grn) WHERE (grn IS NOT NULL AND grn <> '') DO UPDATE SET
+                                    timestamp = EXCLUDED.timestamp,
+                                    receive_date = EXCLUDED.receive_date,
+                                    invoice_no = EXCLUDED.invoice_no,
+                                    po_no = EXCLUDED.po_no,
+                                    line = EXCLUDED.line,
+                                    part_no = EXCLUDED.part_no,
+                                    part_name = EXCLUDED.part_name,
+                                    qty_received = EXCLUDED.qty_received,
+                                    kanban = EXCLUDED.kanban,
+                                    lot = EXCLUDED.lot,
+                                    rack_no = EXCLUDED.rack_no,
+                                    raw_scan = EXCLUDED.raw_scan;
+                            """
+                            extras.execute_batch(p_cur, p_sql, [tuple(r) for r in rows_to_push])
+                            pushed_batches = len(rows_to_push)
+
+                # Pull missing to local
+                if direction in ("bidirectional", "pull_from_cloud"):
+                    missing_in_local_ids = [
+                        r[0] for r in cloud_rb_rows 
+                        if (r[1] and r[1] not in local_rb_grns) or (not r[1] and r[0] not in local_rb_ids)
+                    ]
+                    if missing_in_local_ids:
+                        p_cur.execute("""
                             SELECT timestamp, grn, receive_date, invoice_no, po_no, line, 
                                    part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan 
-                            FROM receive_batches WHERE id IN ({placeholders})
-                        """, chunk)
-                        rows_to_push.extend(s_cur.fetchall())
-                    if rows_to_push:
-                        p_sql = """
-                            INSERT INTO receive_batches 
-                            (timestamp, grn, receive_date, invoice_no, po_no, line, 
-                             part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (grn) WHERE (grn IS NOT NULL AND grn <> '') DO UPDATE SET
-                                timestamp = EXCLUDED.timestamp,
-                                receive_date = EXCLUDED.receive_date,
-                                invoice_no = EXCLUDED.invoice_no,
-                                po_no = EXCLUDED.po_no,
-                                line = EXCLUDED.line,
-                                part_no = EXCLUDED.part_no,
-                                part_name = EXCLUDED.part_name,
-                                qty_received = EXCLUDED.qty_received,
-                                kanban = EXCLUDED.kanban,
-                                lot = EXCLUDED.lot,
-                                rack_no = EXCLUDED.rack_no,
-                                raw_scan = EXCLUDED.raw_scan;
-                        """
-                        extras.execute_batch(p_cur, p_sql, [tuple(r) for r in rows_to_push])
-                        pushed_batches = len(rows_to_push)
-
-            # Pull missing to local
-            if direction in ("bidirectional", "pull_from_cloud"):
-                missing_in_local_ids = [
-                    r[0] for r in cloud_rb_rows 
-                    if (r[1] and r[1] not in local_rb_grns) or (not r[1] and r[0] not in local_rb_ids)
-                ]
-                if missing_in_local_ids:
-                    p_cur.execute(f"""
-                        SELECT timestamp, grn, receive_date, invoice_no, po_no, line, 
-                               part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan 
-                        FROM receive_batches WHERE id = ANY(%s)
-                    """, (missing_in_local_ids,))
-                    rows_to_pull = p_cur.fetchall()
-                    if rows_to_pull:
-                        s_cur.executemany("""
-                            INSERT INTO receive_batches 
-                            (timestamp, grn, receive_date, invoice_no, po_no, line, 
-                             part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT (grn) DO UPDATE SET
-                                timestamp = EXCLUDED.timestamp,
-                                receive_date = EXCLUDED.receive_date,
-                                invoice_no = EXCLUDED.invoice_no,
-                                po_no = EXCLUDED.po_no,
-                                line = EXCLUDED.line,
-                                part_no = EXCLUDED.part_no,
-                                part_name = EXCLUDED.part_name,
-                                qty_received = EXCLUDED.qty_received,
-                                kanban = EXCLUDED.kanban,
-                                lot = EXCLUDED.lot,
-                                rack_no = EXCLUDED.rack_no,
-                                raw_scan = EXCLUDED.raw_scan;
-                        """, rows_to_pull)
-                        s_conn.commit()
-                        pulled_batches = len(rows_to_pull)
+                            FROM receive_batches WHERE id = ANY(%s)
+                        """, (missing_in_local_ids,))
+                        rows_to_pull = p_cur.fetchall()
+                        if rows_to_pull:
+                            s_cur.executemany("""
+                                INSERT INTO receive_batches 
+                                (timestamp, grn, receive_date, invoice_no, po_no, line, 
+                                 part_no, part_name, qty_received, kanban, lot, rack_no, raw_scan)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT (grn) DO UPDATE SET
+                                    timestamp = EXCLUDED.timestamp,
+                                    receive_date = EXCLUDED.receive_date,
+                                    invoice_no = EXCLUDED.invoice_no,
+                                    po_no = EXCLUDED.po_no,
+                                    line = EXCLUDED.line,
+                                    part_no = EXCLUDED.part_no,
+                                    part_name = EXCLUDED.part_name,
+                                    qty_received = EXCLUDED.qty_received,
+                                    kanban = EXCLUDED.kanban,
+                                    lot = EXCLUDED.lot,
+                                    rack_no = EXCLUDED.rack_no,
+                                    raw_scan = EXCLUDED.raw_scan;
+                            """, rows_to_pull)
+                            s_conn.commit()
+                            pulled_batches = len(rows_to_pull)
 
             # ------------------------------------------------------------------
             # 2. Sync deleted_pack_scans (Tombstones - prevents resurrecting deleted scans)
@@ -427,89 +458,109 @@ def sync_all(direction="bidirectional", blocking=True):
             local_ps_map = {r[0]: (r[1], r[2], str(r[3] or "")) for r in s_cur.fetchall() if r[0] not in all_del_ids}
             local_ps_ids = set(local_ps_map.keys())
 
-            p_cur.execute("SELECT id, qty, rack_no, timestamp FROM pack_scans;")
-            cloud_ps_map = {r[0]: (r[1], r[2], str(r[3] or "")) for r in p_cur.fetchall() if r[0] not in all_del_ids}
-            cloud_ps_ids = set(cloud_ps_map.keys())
+            if not local_ps_ids and direction in ("bidirectional", "pull_from_cloud"):
+                # Fast cold-start path: single query pull without passing 13,000+ IDs in ANY(%s)
+                p_cur.execute("""
+                    SELECT id, timestamp, invoice_no, po_no, line, part_scan, 
+                           part_no, part_name, box_scan, box_expected, is_box_valid, 
+                           rack_no, qty, remark 
+                    FROM pack_scans;
+                """)
+                rows_to_pull = [r for r in p_cur.fetchall() if r[0] not in all_del_ids]
+                if rows_to_pull:
+                    s_cur.executemany("""
+                        INSERT OR REPLACE INTO pack_scans 
+                        (id, timestamp, invoice_no, po_no, line, part_scan, 
+                         part_no, part_name, box_scan, box_expected, is_box_valid, 
+                         rack_no, qty, remark)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, rows_to_pull)
+                    s_conn.commit()
+                    pulled_scans = len(rows_to_pull)
+            else:
+                p_cur.execute("SELECT id, qty, rack_no, timestamp FROM pack_scans;")
+                cloud_ps_map = {r[0]: (r[1], r[2], str(r[3] or "")) for r in p_cur.fetchall() if r[0] not in all_del_ids}
+                cloud_ps_ids = set(cloud_ps_map.keys())
 
-            # Push missing to cloud
-            if direction in ("bidirectional", "push_to_cloud"):
-                missing_in_cloud_ps = (local_ps_ids - cloud_ps_ids) - all_del_ids
-                if missing_in_cloud_ps:
-                    rows_to_push = []
-                    for chunk in _chunked(missing_in_cloud_ps, 500):
-                        placeholders = ",".join("?" for _ in chunk)
-                        s_cur.execute(f"""
+                # Push missing to cloud
+                if direction in ("bidirectional", "push_to_cloud"):
+                    missing_in_cloud_ps = (local_ps_ids - cloud_ps_ids) - all_del_ids
+                    if missing_in_cloud_ps:
+                        rows_to_push = []
+                        for chunk in _chunked(missing_in_cloud_ps, 500):
+                            placeholders = ",".join("?" for _ in chunk)
+                            s_cur.execute(f"""
+                                SELECT id, timestamp, invoice_no, po_no, line, part_scan, 
+                                       part_no, part_name, box_scan, box_expected, is_box_valid, 
+                                       rack_no, qty, remark 
+                                FROM pack_scans WHERE id IN ({placeholders})
+                            """, chunk)
+                            rows_to_push.extend(s_cur.fetchall())
+                        if rows_to_push:
+                            p_sql = """
+                                INSERT INTO pack_scans 
+                                (id, timestamp, invoice_no, po_no, line, part_scan, 
+                                 part_no, part_name, box_scan, box_expected, is_box_valid, 
+                                 rack_no, qty, remark)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (id) DO UPDATE SET
+                                    timestamp = EXCLUDED.timestamp,
+                                    invoice_no = EXCLUDED.invoice_no,
+                                    po_no = EXCLUDED.po_no,
+                                    line = EXCLUDED.line,
+                                    part_scan = EXCLUDED.part_scan,
+                                    part_no = EXCLUDED.part_no,
+                                    part_name = EXCLUDED.part_name,
+                                    box_scan = EXCLUDED.box_scan,
+                                    box_expected = EXCLUDED.box_expected,
+                                    is_box_valid = EXCLUDED.is_box_valid,
+                                    rack_no = EXCLUDED.rack_no,
+                                    qty = EXCLUDED.qty,
+                                    remark = EXCLUDED.remark;
+                            """
+                            extras.execute_batch(p_cur, p_sql, [tuple(r) for r in rows_to_push])
+                            pushed_scans = len(rows_to_push)
+
+                # Pull missing to local
+                if direction in ("bidirectional", "pull_from_cloud"):
+                    missing_in_local_ps = (cloud_ps_ids - local_ps_ids) - all_del_ids
+                    if missing_in_local_ps:
+                        p_cur.execute("""
                             SELECT id, timestamp, invoice_no, po_no, line, part_scan, 
                                    part_no, part_name, box_scan, box_expected, is_box_valid, 
                                    rack_no, qty, remark 
-                            FROM pack_scans WHERE id IN ({placeholders})
-                        """, chunk)
-                        rows_to_push.extend(s_cur.fetchall())
-                    if rows_to_push:
-                        p_sql = """
-                            INSERT INTO pack_scans 
-                            (id, timestamp, invoice_no, po_no, line, part_scan, 
-                             part_no, part_name, box_scan, box_expected, is_box_valid, 
-                             rack_no, qty, remark)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (id) DO UPDATE SET
-                                timestamp = EXCLUDED.timestamp,
-                                invoice_no = EXCLUDED.invoice_no,
-                                po_no = EXCLUDED.po_no,
-                                line = EXCLUDED.line,
-                                part_scan = EXCLUDED.part_scan,
-                                part_no = EXCLUDED.part_no,
-                                part_name = EXCLUDED.part_name,
-                                box_scan = EXCLUDED.box_scan,
-                                box_expected = EXCLUDED.box_expected,
-                                is_box_valid = EXCLUDED.is_box_valid,
-                                rack_no = EXCLUDED.rack_no,
-                                qty = EXCLUDED.qty,
-                                remark = EXCLUDED.remark;
-                        """
-                        extras.execute_batch(p_cur, p_sql, [tuple(r) for r in rows_to_push])
-                        pushed_scans = len(rows_to_push)
+                            FROM pack_scans WHERE id = ANY(%s)
+                        """, (list(missing_in_local_ps),))
+                        rows_to_pull = p_cur.fetchall()
+                        if rows_to_pull:
+                            s_cur.executemany("""
+                                INSERT OR REPLACE INTO pack_scans 
+                                (id, timestamp, invoice_no, po_no, line, part_scan, 
+                                 part_no, part_name, box_scan, box_expected, is_box_valid, 
+                                 rack_no, qty, remark)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, rows_to_pull)
+                            s_conn.commit()
+                            pulled_scans = len(rows_to_pull)
 
-            # Pull missing to local
-            if direction in ("bidirectional", "pull_from_cloud"):
-                missing_in_local_ps = (cloud_ps_ids - local_ps_ids) - all_del_ids
-                if missing_in_local_ps:
-                    p_cur.execute(f"""
-                        SELECT id, timestamp, invoice_no, po_no, line, part_scan, 
-                               part_no, part_name, box_scan, box_expected, is_box_valid, 
-                               rack_no, qty, remark 
-                        FROM pack_scans WHERE id = ANY(%s)
-                    """, (list(missing_in_local_ps),))
-                    rows_to_pull = p_cur.fetchall()
-                    if rows_to_pull:
-                        s_cur.executemany("""
-                            INSERT OR REPLACE INTO pack_scans 
-                            (id, timestamp, invoice_no, po_no, line, part_scan, 
-                             part_no, part_name, box_scan, box_expected, is_box_valid, 
-                             rack_no, qty, remark)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, rows_to_pull)
-                        s_conn.commit()
-                        pulled_scans = len(rows_to_pull)
-
-            # Bidirectional sync of updated qty or rack_no on existing records
-            common_ids = (local_ps_ids & cloud_ps_ids) - all_del_ids
-            for cid in common_ids:
-                l_qty, l_rack, l_ts = local_ps_map[cid]
-                c_qty, c_rack, c_ts = cloud_ps_map[cid]
-                if (l_qty, l_rack) != (c_qty, c_rack):
-                    if l_ts >= c_ts:
-                        # Local is newer: push update to cloud
-                        p_cur.execute(
-                            "UPDATE pack_scans SET qty = %s, rack_no = %s, timestamp = %s WHERE id = %s",
-                            (l_qty, l_rack, l_ts, cid)
-                        )
-                    else:
-                        # Cloud is newer: pull update to local
-                        s_cur.execute(
-                            "UPDATE pack_scans SET qty = ?, rack_no = ?, timestamp = ? WHERE id = ?",
-                            (c_qty, c_rack, c_ts, cid)
-                        )
+                # Bidirectional sync of updated qty or rack_no on existing records
+                common_ids = (local_ps_ids & cloud_ps_ids) - all_del_ids
+                for cid in common_ids:
+                    l_qty, l_rack, l_ts = local_ps_map[cid]
+                    c_qty, c_rack, c_ts = cloud_ps_map[cid]
+                    if (l_qty, l_rack) != (c_qty, c_rack):
+                        if l_ts >= c_ts:
+                            # Local is newer: push update to cloud
+                            p_cur.execute(
+                                "UPDATE pack_scans SET qty = %s, rack_no = %s, timestamp = %s WHERE id = %s",
+                                (l_qty, l_rack, l_ts, cid)
+                            )
+                        else:
+                            # Cloud is newer: pull update to local
+                            s_cur.execute(
+                                "UPDATE pack_scans SET qty = ?, rack_no = ?, timestamp = ? WHERE id = ?",
+                                (c_qty, c_rack, c_ts, cid)
+                            )
             # Advance SQLite autoincrement sequence past both pack_scans AND deleted_pack_scans max IDs
             _sync_sqlite_sequences(s_cur)
             s_conn.commit()
